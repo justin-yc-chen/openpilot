@@ -6,6 +6,8 @@
 #include <string>
 #include <vector>
 
+#define __ADCU__
+
 #ifndef __APPLE__
 #include <linux/spi/spidev.h>
 #endif
@@ -54,6 +56,34 @@ private:
   std::recursive_mutex hw_lock;
   void handle_usb_issue(int err, const char func[]);
 };
+
+#ifdef __ADCU__
+class PandaSocketHandle : public PandaCommsHandle {
+public:
+  PandaSocketHandle(std::string path);
+  ~PandaSocketHandle();
+  int control_write(uint8_t request, uint16_t param1, uint16_t param2, unsigned int timeout=TIMEOUT);
+  int control_read(uint8_t request, uint16_t param1, uint16_t param2, unsigned char *data, uint16_t length, unsigned int timeout=TIMEOUT);
+  int bulk_write(unsigned char endpoint, unsigned char* data, int length, unsigned int timeout=TIMEOUT);
+  int bulk_read(unsigned char endpoint, unsigned char* data, int length, unsigned int timeout=TIMEOUT);
+  void cleanup();
+
+  static std::vector<std::string> list();
+
+private:
+  std::vector<uint8_t> make_spi_header(uint8_t endpoint, uint16_t tx_len, uint16_t rx_len);
+  bool transfer_locked(uint8_t endpoint,
+                     const void *tx, size_t tx_len,
+                     uint16_t rx_len,
+                     std::vector<uint8_t> &out_ack,
+                     std::vector<uint8_t> &out_resp,
+                     unsigned int /*timeout_ms*/);
+  bool open();
+  int fd = -1;
+  std::string sock_path;
+  std::recursive_mutex hw_lock;
+};
+#endif
 
 #ifndef __APPLE__
 struct __attribute__((packed)) spi_header {

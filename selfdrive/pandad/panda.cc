@@ -13,14 +13,19 @@
 const bool PANDAD_MAXOUT = getenv("PANDAD_MAXOUT") != nullptr;
 
 Panda::Panda(std::string serial, uint32_t bus_offset) : bus_offset(bus_offset) {
-  // try USB first, then SPI
+  // try USB first, then SPI or socket
   try {
     handle = std::make_unique<PandaUsbHandle>(serial);
     LOGW("connected to %s over USB", serial.c_str());
   } catch (std::exception &e) {
 #ifndef __APPLE__
+  #ifdef __ADCU__
+    handle = std::make_unique<PandaSocketHandle>(serial);
+    LOGW("connected to %s over socket", serial.c_str());
+  #else
     handle = std::make_unique<PandaSpiHandle>(serial);
     LOGW("connected to %s over SPI", serial.c_str());
+  #endif
 #else
     throw e;
 #endif
@@ -55,6 +60,13 @@ std::vector<std::string> Panda::list(bool usb_only) {
   }
 #endif
 
+#ifdef __ADCU__
+  for (const auto &s : PandaSocketHandle::list()) {
+    if (std::find(serials.begin(), serials.end(), s) == serials.end()) {
+      serials.push_back(s);
+    }
+  }
+#endif
   return serials;
 }
 
