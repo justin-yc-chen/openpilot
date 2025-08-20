@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 
+export BOARDD_SKIP_FW_CHECK=1
+
 if [ -z "$BASEDIR" ]; then
   BASEDIR="/data/openpilot"
 fi
