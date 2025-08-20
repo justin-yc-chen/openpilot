@@ -332,15 +332,36 @@ static bool read_n(int fd, uint8_t *buf, size_t len) {
 }
 
 // ---- CRC32 (transport CRC, independent from SPI header checksum) ----
-static uint32_t crc32_ieee(const uint8_t *data, size_t len) {
-  uint32_t crc = 0u;
-  for (size_t i = 0; i < len; ++i) {
-    crc ^= uint32_t(data[i]);
-    for (int k = 0; k < 8; ++k) crc = (crc & 1) ? (crc >> 1) ^ 0xEDB88320u : (crc >> 1);
-  }
-  return crc;
+#define CRC32_INITIAL     0
+static uint32_t crc32_table[256];
+static int crc32_table_init = 0;
+
+static void crc32_init_table(void) {
+    uint32_t poly = 0xEDB88320u;
+    for (uint32_t i = 0; i < 256; ++i) {
+        uint32_t c = i;
+        for (int k = 0; k < 8; ++k) {
+            c = (c & 1) ? (poly ^ (c >> 1)) : (c >> 1);
+        }
+        crc32_table[i] = c;
+    }
+    crc32_table_init = 1;
 }
 
+// Equivalent to Python: zlib.crc32(data, initial) & 0xFFFFFFFF
+uint32_t crc32_py_nozlib(const uint8_t *data, size_t len, uint32_t initial) {
+    if (!crc32_table_init) crc32_init_table();
+
+    // Python/zlib default initial is 0 (then zlib internally does crc32(0, NULL, 0)),
+    // which is effectively seed = 0xFFFFFFFF followed by final XOR with 0xFFFFFFFF.
+    // Using the standard formulation below yields identical results.
+    uint32_t c = initial ? ~initial : 0xFFFFFFFFu;
+
+    for (size_t i = 0; i < len; ++i) {
+        c = crc32_table[(c ^ data[i]) & 0xFFu] ^ (c >> 8);
+    }
+    return ~c; // Final XOR to match zlib/Python
+}
 
 // ---- SYNC & SPI header checksum ----
 // IMPORTANT: replace these with the exact constants/helpers used by PandaSpiHandle.
@@ -402,7 +423,7 @@ bool PandaSocketHandle::transfer_locked(uint8_t endpoint,
   if (tx_len && tx) req.insert(req.end(), (const uint8_t*)tx, (const uint8_t*)tx + tx_len);
 
   // 3) CRC32 over (header||data)
-  const uint32_t tx_crc = crc32_ieee(req.data() + payload_off, spi_header.size() + tx_len);
+  const uint32_t tx_crc = crc32_py_nozlib(req.data() + payload_off, spi_header.size() + tx_len, CRC32_INITIAL);
   put_be32(req, tx_crc);
 
   dlog("xfer: REQ crc32=0x%08X hdr+tx_preview=[%s | %s]",
@@ -428,7 +449,7 @@ bool PandaSocketHandle::transfer_locked(uint8_t endpoint,
   if (!read_n(fd, body.data(), body.size())) return false;
   const uint32_t got_crc = (uint32_t(body[alen+rlen])<<24) | (uint32_t(body[alen+rlen+1])<<16)
                          | (uint32_t(body[alen+rlen+2])<<8) | uint32_t(body[alen+rlen+3]);
-  const uint32_t calc_crc = crc32_ieee(body.data(), alen + rlen);
+  const uint32_t calc_crc = crc32_py_nozlib(body.data(), alen + rlen, CRC32_INITIAL);
   if (got_crc != calc_crc) return false;
 
   out_ack.assign(body.begin(), body.begin() + alen);
