@@ -160,7 +160,8 @@ def main() -> NoReturn:
     # run pandad with all connected serials as arguments
     os.environ['MANAGER_DAEMON'] = 'pandad'
     os.chdir(os.path.join(BASEDIR, "selfdrive/pandad"))
-    subprocess.run(["./pandad", *panda_serials], check=True)
+    #subprocess.run(["./pandad", *panda_serials], check=True)
+    subprocess.run(["./pandad"], check=True)
 
 if __name__ == "__main__":
   main()

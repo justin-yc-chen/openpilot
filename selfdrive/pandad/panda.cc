@@ -48,6 +48,9 @@ std::string Panda::hw_serial() {
 }
 
 std::vector<std::string> Panda::list(bool usb_only) {
+#ifdef __ADCU__
+  std::vector<std::string> serials;
+#else
   std::vector<std::string> serials = PandaUsbHandle::list();
 
 #ifndef __APPLE__
@@ -59,6 +62,8 @@ std::vector<std::string> Panda::list(bool usb_only) {
     }
   }
 #endif
+
+#endif  /* __ADCU__ */
 
 #ifdef __ADCU__
   for (const auto &s : PandaSocketHandle::list()) {
