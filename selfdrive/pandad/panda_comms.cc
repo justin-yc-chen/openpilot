@@ -1,11 +1,18 @@
 #include "selfdrive/pandad/panda.h"
 
 #ifdef __ADCU__
+#undef ADCU_USE_UDS // Use unix domain socket
+
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
 #include <stdint.h>
 #include <errno.h>
+
+// ipv4 socket connection
+#include <netdb.h>
+#include <arpa/inet.h>
+#include <netinet/tcp.h>
 
 #include <algorithm>
 #include <mutex>
@@ -15,7 +22,7 @@
 #include <iomanip>  //debug log
 #include <iostream> // debug log
 #include <sstream>  //debug log
-#endif
+#endif  /* __ADCU__ */
 
 #include <cassert>
 #include <stdexcept>
@@ -264,10 +271,24 @@ int PandaUsbHandle::bulk_read(unsigned char endpoint, unsigned char* data, int l
 static constexpr char UDS_MAGIC[4] = {'P','S','C','K'};
 static constexpr uint8_t UDS_VER = 1;
 
+#ifdef ADCU_USE_UDS
 static const char* default_sock_path() {
   const char *p = ::getenv("PANDA_SPI_SOCKET");
   return p ? p : "/tmp/panda_spi.sock";
 }
+#endif
+
+static inline const char* default_host() {
+  const char *p = ::getenv("PANDA_SPI_HOST");
+  return p ? p : "127.0.0.1";
+}
+static inline const char* default_port() {
+  const char *p = ::getenv("PANDA_SPI_PORT");
+  return p ? p : "13337";
+}
+
+std::string host_ = default_host();
+std::string port_ = default_port();
 
 // ======= simple debug logging =======
 static bool socket_log_enabled() {
@@ -546,6 +567,44 @@ void PandaSocketHandle::cleanup() {
 
 bool PandaSocketHandle::open() {
   if (fd >= 0) return true;
+
+  addrinfo hints{}; hints.ai_socktype = SOCK_STREAM; hints.ai_family = AF_UNSPEC;
+  addrinfo *res = nullptr;
+  int rc = ::getaddrinfo(host_.c_str(), port_.c_str(), &hints, &res);
+  if (rc != 0) { dlog("open: getaddrinfo(%s:%s): %s", host_.c_str(), port_.c_str(), gai_strerror(rc)); return false; }
+
+  int s = -1;
+  for (addrinfo *ai = res; ai; ai = ai->ai_next) {
+    s = ::socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+    if (s < 0) continue;
+
+    // optional timeouts
+    if (const char *to = ::getenv("PANDA_SPI_SOCKET_TIMEOUT_MS")) {
+      int ms = std::max(0, atoi(to));
+      timeval tv{ ms/1000, (ms%1000)*1000 };
+      ::setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+      ::setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    }
+    int one = 1;
+    ::setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    ::setsockopt(s, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
+
+    if (::connect(s, ai->ai_addr, ai->ai_addrlen) == 0) {
+      fd = s; break;
+    }
+    ::close(s); s = -1;
+  }
+  ::freeaddrinfo(res);
+
+  if (fd < 0) { dlog("open: connect(%s:%s) failed", host_.c_str(), port_.c_str()); return false; }
+
+  dlog("open: connected to %s:%s", host_.c_str(), port_.c_str());
+  return true;
+}
+
+#if 0
+bool PandaSocketHandle::open() {
+  if (fd >= 0) return true;
   int s = ::socket(AF_UNIX, SOCK_STREAM, 0);
   if (s < 0) return false;
 
@@ -571,11 +630,15 @@ bool PandaSocketHandle::open() {
   fd = s;
   return true;
 }
+#endif
 
 std::vector<std::string> PandaSocketHandle::list() {
+#ifdef ADCU_USE_UDS
   // UDS transport isn't enumerated like USB; return a single logical entry.
   const char *p = default_sock_path();
   return { p };
+#endif
+  return { std::string("tcp:") + default_host() + ":" + default_port() };
 }
 
 // Builds the SPI header exactly like PandaSpiHandle (LE <BBHH> + 1B checksum)

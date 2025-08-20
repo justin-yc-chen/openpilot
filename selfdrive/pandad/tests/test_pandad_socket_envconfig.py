@@ -21,6 +21,9 @@ from collections import deque
 
 # ---------------- Config (env) ----------------
 SOCK_PATH = os.getenv("PANDA_SPI_SOCKET", "/tmp/panda_spi.sock")
+BIND_HOST = os.getenv("PANDA_SPI_BIND", "0.0.0.0")
+PORT = int(os.getenv("PANDA_SPI_PORT", "13337"))
+
 INJECT_PATH = os.getenv("PANDA_SPI_INJECT", "/tmp/panda_spi_inject.sock")  # AF_UNIX/DGRAM injector
 
 LOG_LEVEL = os.getenv("PANDA_SPI_LOGLEVEL", "INFO").upper()
@@ -381,13 +384,22 @@ def handle_client(conn: socket.socket, addr, *, preview_bytes: int = 32) -> None
 
 # ---------------- Server ----------------
 def serve(sock_path: str) -> None:
-  if os.path.exists(sock_path):
-    os.unlink(sock_path)
-  srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-  srv.bind(sock_path)
-  os.chmod(sock_path, 0o660)
-  srv.listen(8)
-  log.info("Listening on %s", sock_path)
+  # Unix domain socket connection
+  # if os.path.exists(sock_path):
+  #   os.unlink(sock_path)
+  # srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+  # srv.bind(sock_path)
+  # os.chmod(sock_path, 0o660)
+  # srv.listen(8)
+  # log.info("Listening on %s", sock_path)
+
+  # IP connection
+  srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+  srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+  srv.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+  srv.bind((BIND_HOST, PORT))
+  srv.listen(16)
+  log.info("Listening on %s:%d", BIND_HOST, PORT)
 
   threading.Thread(target=injector_thread, daemon=True).start()
   if FAKE_CAN:
