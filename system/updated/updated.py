@@ -409,7 +409,7 @@ class Updater:
 def main() -> None:
   params = Params()
 
-  if params.get_bool("DisableUpdates"):
+  if params.get_bool("DisableUpdates") or True:
     cloudlog.warning("updates are disabled by the DisableUpdates param")
     exit(0)
 
