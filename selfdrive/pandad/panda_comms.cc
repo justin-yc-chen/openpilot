@@ -389,6 +389,7 @@ PandaSocketHandle::PandaSocketHandle(std::string path) : PandaCommsHandle(path) 
 
 PandaSocketHandle::~PandaSocketHandle() {
   cleanup();
+  connected = false;
 }
 
 bool PandaSocketHandle::transfer_locked(uint8_t endpoint,
