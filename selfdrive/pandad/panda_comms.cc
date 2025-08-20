@@ -247,11 +247,15 @@ int PandaUsbHandle::bulk_read(unsigned char endpoint, unsigned char* data, int l
 #ifdef __ADCU__
 /* PandaSocketHandle implementation */
 
+//TODO:
+// 1. check when to set comms_healthy = false;
+
+
 // Socket-backed comms handle shaped like PandaSpiHandle.
 //
 // Transport contract (UDS):
-//   REQ:  "PSCK" | 0x01 | hlen(be16) | dlen(be32) | rlen(be32) | header | data | crc32(payload)
-//   RESP: "PSCK" | 0x01 | alen(be32) | rlen(be32) | data_ack | data_resp | crc32(payload)
+//   REQ:  "PSCK" | ver 0x01 | hlen(be16) | dlen(be32) | rlen(be32) | header | data | crc32(payload)
+//   RESP: "PSCK" | ver 0x01 | alen(be32) | rlen(be32) | data_ack | data_resp | crc32(payload)
 //
 // SPI header (payload 'header', little-endian), identical to PandaSpiHandle:
 //   struct <BBHH>: SYNC, endpoint, len(data), max_rx_len, then +1B checksum(same algo as PandaSpiHandle)
@@ -374,6 +378,9 @@ bool PandaSocketHandle::transfer_locked(uint8_t endpoint,
                      unsigned int timeout_ms) {
   if (fd < 0 && !open()) return false;
 
+  dlog("xfer(begin): ep=0x%02X tx_len=%zu rx_len=%u timeout=%u",
+     endpoint, tx_len, rx_len, timeout_ms);
+
   // 1) UDS request header
   std::vector<uint8_t> hdr;
   hdr.reserve(4 + 1 + 2 + 4 + 4);
@@ -383,6 +390,9 @@ bool PandaSocketHandle::transfer_locked(uint8_t endpoint,
   put_be16(hdr, uint16_t(spi_header.size()));      // hlen
   put_be32(hdr, uint32_t(tx_len));                 // dlen
   put_be32(hdr, uint32_t(rx_len));                 // rlen
+
+  dlog("xfer: REQ hlen=%u dlen=%u rlen=%u",
+       unsigned(spi_header.size()), unsigned(tx_len), unsigned(rx_len));
 
   // 2) payload
   std::vector<uint8_t> req; req.reserve(hdr.size() + spi_header.size() + tx_len + 4);
@@ -395,7 +405,14 @@ bool PandaSocketHandle::transfer_locked(uint8_t endpoint,
   const uint32_t tx_crc = crc32_ieee(req.data() + payload_off, spi_header.size() + tx_len);
   put_be32(req, tx_crc);
 
+  dlog("xfer: REQ crc32=0x%08X hdr+tx_preview=[%s | %s]",
+       tx_crc,
+       hex_preview(spi_header.data(), spi_header.size()).c_str(),
+       tx_len ? hex_preview(reinterpret_cast<const uint8_t*>(tx), tx_len).c_str() : "<empty>");
+
   if (!write_all(fd, req.data(), req.size())) return false;
+
+  dlog("xfer: sent %zu bytes", req.size());
 
   // 4) read response header
   uint8_t rhdr[4 + 1 + 4 + 4];
@@ -403,6 +420,8 @@ bool PandaSocketHandle::transfer_locked(uint8_t endpoint,
   if (::memcmp(rhdr, UDS_MAGIC, 4) != 0 || rhdr[4] != UDS_VER) return false;
   const uint32_t alen = (uint32_t(rhdr[5])<<24) | (uint32_t(rhdr[6])<<16) | (uint32_t(rhdr[7])<<8) | uint32_t(rhdr[8]);
   const uint32_t rlen = (uint32_t(rhdr[9])<<24) | (uint32_t(rhdr[10])<<16) | (uint32_t(rhdr[11])<<8) | uint32_t(rhdr[12]);
+
+  dlog("xfer: RESP alen=%u rlen=%u", unsigned(alen), unsigned(rlen));
 
   // 5) read payload + CRC, validate, split
   std::vector<uint8_t> body; body.resize(alen + rlen + 4);
@@ -414,6 +433,13 @@ bool PandaSocketHandle::transfer_locked(uint8_t endpoint,
 
   out_ack.assign(body.begin(), body.begin() + alen);
   out_resp.assign(body.begin() + alen, body.begin() + alen + rlen);
+
+  dlog("xfer: ACK %zu bytes [%s]", out_ack.size(),
+       hex_preview(out_ack.data(), out_ack.size()).c_str());
+  dlog("xfer: RESP %zu bytes [%s]", out_resp.size(),
+       hex_preview(out_resp.data(), out_resp.size()).c_str());
+
+  dlog("xfer(end): ok");
   return true;
 }
 
@@ -453,7 +479,7 @@ int PandaSocketHandle::control_read(uint8_t request, uint16_t param1, uint16_t p
        request, param1, param2, length, timeout, ctrl.size(), hex_preview(ctrl.data(), ctrl.size()).c_str());
 
   std::vector<uint8_t> ack, resp;
-  if (!transfer_locked(/*endpoint=*/0x80, ctrl.data(), ctrl.size(), /*max_rx_len=*/length, ack, resp, timeout)) {
+  if (!transfer_locked(/*endpoint=*/0x00, ctrl.data(), ctrl.size(), /*max_rx_len=*/length, ack, resp, timeout)) {
     return -1;
   }
   // Copy response bytes out
