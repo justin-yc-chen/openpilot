@@ -116,8 +116,12 @@ static size_t fifo_pop_up_to(fifo_t *f, uint8_t *out, size_t want, int block_ms)
 
 // ================= CAN TX queue (typed) =================
 typedef struct {
-  int bus;             // 0..N-1 -> interface index
-  struct can_frame fr; // classic CAN (dlc<=8)
+  int bus;              // 0..N-1 -> interface index
+  bool is_fd;           // false: classic CAN; true: CAN FD
+  union {
+    struct can_frame     cf;   // classic
+    struct canfd_frame   cfd;  // FD
+  } u;
 } tx_item_t;
 
 typedef struct tx_node {
@@ -378,25 +382,34 @@ static void can_header_pack(uint8_t *out_hdr, uint8_t reserved, uint8_t bus, uin
 // Parse header fields (no checksum check here)
 static inline void can_header_parse_nochk(const uint8_t *b6, uint8_t *bus, uint8_t *dlc,
                                           uint8_t *rejected, uint8_t *returned, uint8_t *extended, uint32_t *addr){
-  *bus = (b6[0] >> 4) & 0x7;
-  *dlc = (b6[0] & 0xF);
-  uint32_t v; memcpy(&v, &b6[1], 4); // little-endian
-  *rejected = (uint8_t)((v >> 31) & 1u);
-  *returned = (uint8_t)((v >> 30) & 1u);
-  *extended = (uint8_t)((v >> 29) & 1u);
-  *addr = (v & 0x1FFFFFFFu);
+  can_header_t *hdr = (can_header_t *)(b6);
+  *bus = hdr->bus;
+  *dlc = hdr->data_len_code;
+  *rejected = hdr->rejected;
+  *returned = hdr->returned;
+  *extended = hdr->extended;
+  *addr = hdr->addr;
 }
 
 // Verify checksum against payload data
-static inline int can_header_verify(const uint8_t *b6, const uint8_t *data, size_t data_len){
-  uint8_t calc = can_checksum_header_plus_data(b6, data, data_len);
-  return (calc == b6[5]) ? 0 : -1;
+static inline int can_header_verify(const uint8_t *hdr, const uint8_t *data, size_t data_len){
+  uint8_t calc_crc = can_checksum_header_plus_data(hdr, data, data_len);
+
+  if (calc_crc == hdr[5]) {
+    return 0;
+  } else {
+    return -1;
+  }
 }
 
 // ================= SocketCAN setup & I/O =================
 static int can_open(const char *ifname){
+  const int enable_fd = 1;
   int s = socket(PF_CAN, SOCK_RAW, CAN_RAW);
   if (s<0){ dlog("socketCAN: socket fail %s (%s)", ifname, strerror(errno)); return -1; }
+  if (setsockopt(s, SOL_CAN_RAW, CAN_RAW_FD_FRAMES, &enable_fd, sizeof(enable_fd)) < 0) {
+    dlog("socketCAN: enabling FD frames failed on %s: %s", ifname, strerror(errno));
+  }
   struct ifreq ifr; memset(&ifr,0,sizeof(ifr)); strncpy(ifr.ifr_name, ifname, IFNAMSIZ-1);
   if (ioctl(s, SIOCGIFINDEX, &ifr) < 0){ dlog("socketCAN: no iface %s", ifname); close(s); return -1; }
   struct sockaddr_can addr = { .can_family = AF_CAN, .can_ifindex = ifr.ifr_ifindex };
@@ -592,36 +605,47 @@ static void *socket_client_thread(void *arg){
       } else if (tx_len == dlen && rx_len == 0){
         // bulk_write: parse stream of [can_header(6B)+data]
         alen = dlen; ack = (uint8_t*)calloc(1, alen);
-        dlog("handling %s ep=%d tx_len=%d rx_len=%d alen=%d", is_ctrl ? "ctrl":"bulk", ep, tx_len, rx_len, alen);
+        dlog("bulk_write: ep=%d dlen=%u", ep, dlen);
         if (ep == CAN_TX_EP && dlen) {
-          size_t off=0;
+          size_t off = 0;
           while (off + 6 <= dlen) {
             // peek header
             const uint8_t *hdr = data + off;
             uint8_t bus, dlc, rej, ret, ext; uint32_t addr;
             can_header_parse_nochk(hdr, &bus, &dlc, &rej, &ret, &ext, &addr);
             uint8_t len = dlc_to_len(dlc);
+            // FIXME: support CAN FD
             if (len > 8) len = 8; // classic CAN only in this daemon
             if (off + 6 + len > dlen) {
               dlog("bulk_write: truncated CAN frame (need %u bytes payload)", len);
               break;
             }
-            const uint8_t *pl = data + off + 6;
+            const uint8_t *can_data = data + off + sizeof(can_header_t);
 
             // checksum over header (first 5 bytes) + data
-            if (can_header_verify(hdr, pl, len) != 0){
-              dlog("bulk_write: CAN header checksum mismatch (hdr[5]=0x%02X, calc!=)", hdr[5]);
+            if (can_header_verify(hdr, can_data, len) != 0){
+              dlog("bulk_write: CAN header checksum mismatch (got 0x%02X)", hdr[5]);
               break; // drop remainder of this packet to be safe
             }
 
             tx_item_t it; memset(&it, 0, sizeof(it));
             it.bus = (int)bus;
-            it.fr.can_id = ext ? (addr | CAN_EFF_FLAG) : (addr & CAN_SFF_MASK);
-            it.fr.can_dlc = len;
-            memcpy(it.fr.data, pl, len);
+            if (len <= 8) {
+              it.is_fd = false;
+              it.u.cf.can_id  = ext ? (addr | CAN_EFF_FLAG) : (addr & CAN_SFF_MASK);
+              it.u.cf.can_dlc = len;
+              memcpy(it.u.cf.data, can_data, len);
+            } else {
+              it.is_fd = true;
+              it.u.cfd.can_id = ext ? (addr | CAN_EFF_FLAG) : (addr & CAN_SFF_MASK);
+              it.u.cfd.len    = len;            // 0..64
+              it.u.cfd.flags  = CANFD_BRS ? CANFD_BRS : 0;
+              memset(it.u.cfd.data, 0, sizeof(it.u.cfd.data));
+              memcpy(it.u.cfd.data, can_data, len);
+            }
             txq_push(&g_can_tx_queue, &it);
-
-            dlog("bulk_write: queued CAN TX bus=%d id=0x%X ext=%d len=%u", it.bus, addr, ext, len);
+            dlog("bulk_write: TX queued bus=%d id=0x%X ext=%u len=%u%s",
+                  it.bus, addr, ext, len, it.is_fd ? " (FD)" : "");
             off += 6 + len;
           }
         }
@@ -664,7 +688,11 @@ static void *can_tx_thread(void *arg){
     if (it.bus < 0 || it.bus >= g_num_ifaces) continue;
     can_iface_t *iface = &g_ifaces[it.bus];
     if (iface->fd < 0) continue;
-    (void)write(iface->fd, &it.fr, sizeof(it.fr));
+    if (!it.is_fd) {
+      (void)write(iface->fd, &it.u.cf, sizeof(it.u.cf));
+    } else {
+      (void)write(iface->fd, &it.u.cfd, sizeof(it.u.cfd));
+    }
   }
   dlog("can_tx_thread exit");
   return NULL;
@@ -673,43 +701,50 @@ static void *can_tx_thread(void *arg){
 // (D) can_rx_thread: read SocketCAN, encode header+data, enqueue to CAN_RX_QUEUE
 static void *can_rx_thread(void *arg){
   (void)arg;
-  struct can_frame fr;
+  // big enough for FD
+  union { struct can_frame cf; struct canfd_frame cfd; uint8_t raw[128]; } u;
+
   while (g_running) {
     for (int i = 0; i < g_num_ifaces; i++) {
       if (g_ifaces[i].fd < 0) {
         // invalid fd, try next
         continue;
       }
-      ssize_t n = read(g_ifaces[i].fd, &fr, sizeof(fr));
-      if (n < 0) {
-        if (errno == EINTR || errno == EAGAIN) {
-          ; // error handling?
-        }
-        continue;
-      }
-      if (n != sizeof(fr)) {
-        continue;
-      }
+      ssize_t n = read(g_ifaces[i].fd, &u, sizeof(u));
+      if (n < 0) { if (errno==EINTR || errno==EAGAIN) continue; continue; }
+      if (n != CAN_MTU && n != CANFD_MTU) continue;
+
+      uint8_t is_fd = (n == CANFD_MTU) ? 1 : 0;
+      uint8_t len, ext; uint32_t addr; const uint8_t *pdata;
 
       // Build header (checksum over header[0..4] + data)
-      uint8_t hdr[6] = { 0 };
+      if (!is_fd) {
+        len = u.cf.can_dlc > 8 ? 8 : u.cf.can_dlc;
+        ext = (u.cf.can_id & CAN_EFF_FLAG) ? 1 : 0;
+        addr = ext ? (u.cf.can_id & CAN_EFF_MASK) : (u.cf.can_id & CAN_SFF_MASK);
+        pdata = u.cf.data;
+      } else {
+        len = u.cfd.len > 64 ? 64 : u.cfd.len;
+        ext = (u.cfd.can_id & CAN_EFF_FLAG) ? 1 : 0;
+        addr = ext ? (u.cfd.can_id & CAN_EFF_MASK) : (u.cfd.can_id & CAN_SFF_MASK);
+        pdata = u.cfd.data;
+      }
       uint8_t bus = (uint8_t)g_ifaces[i].bus_index;
-      uint8_t ext = (fr.can_id & CAN_EFF_FLAG) ? 1 : 0;
-      uint32_t addr = ext ? (fr.can_id & CAN_EFF_MASK) : (fr.can_id & CAN_SFF_MASK);
-      uint8_t len = fr.can_dlc > 8 ? 8 : fr.can_dlc;
       uint8_t dlc = len_to_dlc(len);
 
-      can_header_pack(hdr, 0, bus, dlc, 0, 0, ext, addr, fr.data, len);
+      uint8_t hdr[6] = { 0 };
+      can_header_pack(hdr, 0, bus, dlc, 0, 0, ext, addr, pdata, len);
 
       // Append header + data into one contiguous record
-      uint8_t buf[6 + 8] = { 0 };
-      memcpy(buf, hdr, 6);
-      memcpy(buf+6, fr.data, len);
+      // header + data (len may be up to 64)
+      uint8_t buf[sizeof(can_header_t) + 64] = { 0 };
+      memcpy(buf, hdr, sizeof(can_header_t));
+      memcpy(buf + sizeof(can_header_t), pdata, len);
 
       // >>> NEW: debug log for the packet being enqueued
       if (LOG_CAN_RX_ENQ) {
-        char data_hex[256] = { 0 };
-        hex_preview(data_hex, sizeof(data_hex), fr.data, len, LOG_CAN_RX_BYTES);
+        char data_hex[512] = { 0 };
+        hex_preview(data_hex, sizeof(data_hex), pdata, len, LOG_CAN_RX_BYTES);
         dlog("can_rx: enqueue bus=%u id=0x%08X%s dlc=%u len=%u csum=0x%02X  hdr={%02X %02X %02X %02X %02X %02X} data=[%s] total=%u",
              bus, addr, ext ? " (EFF)" : "", dlc, len, hdr[5],
              hdr[0], hdr[1], hdr[2], hdr[3], hdr[4], hdr[5],
