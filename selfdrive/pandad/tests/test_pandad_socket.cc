@@ -31,6 +31,7 @@
 #include <sys/types.h>
 #include <time.h>
 #include <unistd.h>
+#include <poll.h>
 
 // ================= Config (env) =================
 static const char *ENV_BIND   = "PANDA_SPI_BIND";
@@ -404,18 +405,23 @@ static inline int can_header_verify(const uint8_t *hdr, const uint8_t *data, siz
 
 // ================= SocketCAN setup & I/O =================
 static int can_open(const char *ifname){
-  const int enable_fd = 1;
   int s = socket(PF_CAN, SOCK_RAW, CAN_RAW);
   if (s<0){ dlog("socketCAN: socket fail %s (%s)", ifname, strerror(errno)); return -1; }
-  if (setsockopt(s, SOL_CAN_RAW, CAN_RAW_FD_FRAMES, &enable_fd, sizeof(enable_fd)) < 0) {
-    dlog("socketCAN: enabling FD frames failed on %s: %s", ifname, strerror(errno));
-  }
   struct ifreq ifr; memset(&ifr,0,sizeof(ifr)); strncpy(ifr.ifr_name, ifname, IFNAMSIZ-1);
   if (ioctl(s, SIOCGIFINDEX, &ifr) < 0){ dlog("socketCAN: no iface %s", ifname); close(s); return -1; }
   struct sockaddr_can addr = { .can_family = AF_CAN, .can_ifindex = ifr.ifr_ifindex };
   if (bind(s,(struct sockaddr*)&addr,sizeof(addr))<0){ dlog("socketCAN: bind %s failed: %s", ifname, strerror(errno)); close(s); return -1; }
-  // Optional non-blocking:
-  // int fl = fcntl(s, F_GETFL, 0); fcntl(s, F_SETFL, fl | O_NONBLOCK);
+
+  // enable CAN FD reception (ok if it fails on non-FD interfaces)
+  int enable_fd = 1;
+  (void)setsockopt(s, SOL_CAN_RAW, CAN_RAW_FD_FRAMES, &enable_fd, sizeof(enable_fd));
+
+  // set nonblocking (use env PANDA_CAN_NONBLOCK=0 to disable)
+  int nb = getenv("PANDA_CAN_NONBLOCK") ? atoi(getenv("PANDA_CAN_NONBLOCK")) : 1;
+  if (nb) {
+    int fl = fcntl(s, F_GETFL, 0);
+    fcntl(s, F_SETFL, fl | O_NONBLOCK);
+  }
   return s;
 }
 
@@ -701,61 +707,107 @@ static void *can_tx_thread(void *arg){
 // (D) can_rx_thread: read SocketCAN, encode header+data, enqueue to CAN_RX_QUEUE
 static void *can_rx_thread(void *arg){
   (void)arg;
-  // big enough for FD
+
+  // Build pollfd array once (interfaces are static in this daemon)
+  int nfd = 0;
+  for (int i=0;i<g_num_ifaces;i++) if (g_ifaces[i].fd >= 0) nfd++;
+  if (nfd == 0) { dlog("can_rx_thread: no CAN interfaces"); return NULL; }
+
+  struct pollfd *pfds = (struct pollfd*)calloc(nfd, sizeof(*pfds));
+  int *idx_map = (int*)calloc(nfd, sizeof(int));
+  int k = 0;
+  for (int i=0;i<g_num_ifaces;i++) {
+    if (g_ifaces[i].fd >= 0) {
+      pfds[k].fd = g_ifaces[i].fd;
+      pfds[k].events = POLLIN | POLLERR | POLLHUP;
+      idx_map[k] = i;   // map poll slot -> iface index
+      k++;
+    }
+  }
+  int poll_timeout = getenv("PANDA_CAN_POLL_TIMEOUT_MS") ? atoi(getenv("PANDA_CAN_POLL_TIMEOUT_MS")) : 10;
+
   union { struct can_frame cf; struct canfd_frame cfd; uint8_t raw[128]; } u;
 
   while (g_running) {
-    for (int i = 0; i < g_num_ifaces; i++) {
-      if (g_ifaces[i].fd < 0) {
-        // invalid fd, try next
-        continue;
-      }
-      ssize_t n = read(g_ifaces[i].fd, &u, sizeof(u));
-      if (n < 0) { if (errno==EINTR || errno==EAGAIN) continue; continue; }
-      if (n != CAN_MTU && n != CANFD_MTU) continue;
-
-      uint8_t is_fd = (n == CANFD_MTU) ? 1 : 0;
-      uint8_t len, ext; uint32_t addr; const uint8_t *pdata;
-
-      // Build header (checksum over header[0..4] + data)
-      if (!is_fd) {
-        len = u.cf.can_dlc > 8 ? 8 : u.cf.can_dlc;
-        ext = (u.cf.can_id & CAN_EFF_FLAG) ? 1 : 0;
-        addr = ext ? (u.cf.can_id & CAN_EFF_MASK) : (u.cf.can_id & CAN_SFF_MASK);
-        pdata = u.cf.data;
-      } else {
-        len = u.cfd.len > 64 ? 64 : u.cfd.len;
-        ext = (u.cfd.can_id & CAN_EFF_FLAG) ? 1 : 0;
-        addr = ext ? (u.cfd.can_id & CAN_EFF_MASK) : (u.cfd.can_id & CAN_SFF_MASK);
-        pdata = u.cfd.data;
-      }
-      uint8_t bus = (uint8_t)g_ifaces[i].bus_index;
-      uint8_t dlc = len_to_dlc(len);
-
-      uint8_t hdr[6] = { 0 };
-      can_header_pack(hdr, 0, bus, dlc, 0, 0, ext, addr, pdata, len);
-
-      // Append header + data into one contiguous record
-      // header + data (len may be up to 64)
-      uint8_t buf[sizeof(can_header_t) + 64] = { 0 };
-      memcpy(buf, hdr, sizeof(can_header_t));
-      memcpy(buf + sizeof(can_header_t), pdata, len);
-
-      // >>> NEW: debug log for the packet being enqueued
-      if (LOG_CAN_RX_ENQ) {
-        char data_hex[512] = { 0 };
-        hex_preview(data_hex, sizeof(data_hex), pdata, len, LOG_CAN_RX_BYTES);
-        dlog("can_rx: enqueue bus=%u id=0x%08X%s dlc=%u len=%u csum=0x%02X  hdr={%02X %02X %02X %02X %02X %02X} data=[%s] total=%u",
-             bus, addr, ext ? " (EFF)" : "", dlc, len, hdr[5],
-             hdr[0], hdr[1], hdr[2], hdr[3], hdr[4], hdr[5],
-             data_hex, (unsigned)(6 + len));
-      }
-      fifo_push(&g_can_rx_fifo, buf, 6 + len);
+    int rc = poll(pfds, nfd, poll_timeout);
+    if (rc < 0) {
+      if (errno == EINTR) continue;
+      dlog("can_rx_thread: poll error: %s", strerror(errno));
+      break;
     }
-    // gentle sleep to avoid hot spinning if no traffic
-    struct timespec tv = {.tv_sec=0, .tv_nsec=1000000}; // 1ms
-    nanosleep(&tv, NULL);
+    if (rc == 0) continue;  // timeout
+
+    for (int p = 0; p < nfd; p++) {
+      if (!(pfds[p].revents & (POLLIN | POLLERR | POLLHUP))) continue;
+
+      int iface_idx = idx_map[p];
+      int fd = pfds[p].fd;
+      if (fd < 0) continue;
+
+      // Drain all available frames from this fd (nonblocking recommended)
+      for (;;) {
+        ssize_t n = read(fd, &u, sizeof(u));
+        if (n < 0) {
+          if (errno == EWOULDBLOCK || errno == EAGAIN || errno == EINTR) break;
+          // other error: keep going; poll will tell us again or fd may be closed on shutdown
+          break;
+        }
+        if (n == 0) { // peer closed? shouldn't happen on PF_CAN
+          break;
+        }
+        if (n != CAN_MTU && n != CANFD_MTU) {
+          // unexpected size; ignore
+          break;
+        }
+
+        // Decode common fields
+        uint8_t  is_fd = (n == CANFD_MTU) ? 1 : 0;
+        uint8_t  len, ext; uint32_t addr; const uint8_t *pdata;
+
+        if (!is_fd) {
+          len  = (u.cf.can_dlc > 8) ? 8 : u.cf.can_dlc;
+          ext  = (u.cf.can_id & CAN_EFF_FLAG) ? 1 : 0;
+          addr = ext ? (u.cf.can_id & CAN_EFF_MASK) : (u.cf.can_id & CAN_SFF_MASK);
+          pdata = u.cf.data;
+        } else {
+          len  = (u.cfd.len > 64) ? 64 : u.cfd.len;
+          ext  = (u.cfd.can_id & CAN_EFF_FLAG) ? 1 : 0;
+          addr = ext ? (u.cfd.can_id & CAN_EFF_MASK) : (u.cfd.can_id & CAN_SFF_MASK);
+          pdata = u.cfd.data;
+        }
+
+        // Pack your 6B header + payload and enqueue
+        uint8_t bus = (uint8_t)g_ifaces[iface_idx].bus_index;
+        uint8_t dlc = len_to_dlc(len);
+
+        uint8_t hdr[6];
+        can_header_pack(hdr, 0, bus, dlc, 0, 0, ext, addr, pdata, len);
+
+        uint8_t out[6 + 64];
+        memcpy(out, hdr, 6);
+        memcpy(out + 6, pdata, len);
+        fifo_push(&g_can_rx_fifo, out, 6 + len);
+
+        // Optional debug
+        if (LOG_CAN_RX_ENQ) {
+          char data_hex[256]; hex_preview(data_hex, sizeof(data_hex), pdata, len, LOG_CAN_RX_BYTES);
+          dlog("can_rx: enqueue bus=%u id=0x%X%s len=%u%s csum=0x%02X",
+               bus, addr, ext ? " (EFF)" : "", len, is_fd ? " (FD)" : "", hdr[5]);
+          // dlog("can_rx: data=[%s]", data_hex);
+        }
+
+        // Loop to read more frames from this fd until EAGAIN
+      }
+
+      if (pfds[p].revents & (POLLERR | POLLHUP)) {
+        // Soft handling: keep running; shutdown will close fds
+        // You could mark this fd invalid if desired.
+      }
+    }
   }
+
+  free(pfds);
+  free(idx_map);
   dlog("can_rx_thread exit");
   return NULL;
 }
@@ -781,7 +833,7 @@ int main(void){
   }
 
   // SocketCAN ifaces
-  const char *ifcsv = getenv(ENV_IFACES); if (!ifcsv) ifcsv="vcan1";
+  const char *ifcsv = getenv(ENV_IFACES); if (!ifcsv) ifcsv="vcan1,vcan2,vcan3";
   char *ifs = strdup(ifcsv);
   int num=1; for (char *p=ifs; *p; p++) if (*p==',') num++;
   g_ifaces = (can_iface_t*)calloc(num, sizeof(can_iface_t)); g_num_ifaces=num;
@@ -790,6 +842,7 @@ int main(void){
     snprintf(g_ifaces[idx].ifname, IFNAMSIZ, "%s", tok);
     g_ifaces[idx].bus_index = idx;
     g_ifaces[idx].fd = can_open(tok);
+    dlog("opened socket %s", g_ifaces[idx].ifname);
     idx++; tok=strtok_r(NULL,",",&save);
   }
   free(ifs);
